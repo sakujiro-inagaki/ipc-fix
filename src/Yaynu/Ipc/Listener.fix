@@ -1,0 +1,174 @@
+// Server-side Unix-domain listener.
+//
+// `UdsListener` owns the listening socket fd (not handed to `fdopen`,
+// since we `accept` against the raw fd rather than reading/writing it).
+// Each `accept` returns a new `UdsStream` whose own IOHandle owns the
+// connected fd.
+//
+// For filesystem paths, `bind` unlinks any stale socket file first
+// (stale-socket recovery), and `close` unlinks the file it created.
+// Abstract sockets touch no filesystem object, so both steps are skipped.
+// Backlog is fixed at 128 — the Linux/macOS soft cap is far higher, so
+// 128 is a safe starting point without tuning.
+module Yaynu.Ipc.Listener;
+
+import Yaynu.Ipc.Ffi;
+import Yaynu.Ipc.Path;
+import Yaynu.Ipc.Stream;
+
+type UdsListener = box struct {
+    fd : CInt,
+    path : UdsPath
+};
+
+namespace UdsListener {
+
+    local_path : UdsListener -> UdsPath;
+    local_path = |l| l.@path;
+
+    as_raw_fd : UdsListener -> CInt;
+    as_raw_fd = |l| l.@fd;
+
+    // Create an AF_UNIX / SOCK_STREAM socket, bind it to `path`, and
+    // begin listening. For a filesystem path, a pre-existing socket file
+    // is unlinked first so a stale socket from a prior crash does not
+    // cause EADDRINUSE. The partial fd is closed on any failure.
+    bind : UdsPath -> IOFail UdsListener;
+    bind = |path| (
+        let fd = *fix_ipc_socket(()).lift;
+        if fd.to_I64 < 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let msg = *ipc_error_string("socket", errnum).lift;
+            throw $ msg
+        };
+
+        // Best-effort unlink of a stale filesystem socket. We ignore the
+        // result: ENOENT (nothing there) is the common, expected case.
+        let _ = *(match path._fs_c_path {
+            none()      => pure $ (),
+            some(cpath) => (
+                let _ = *cpath.borrow_boxed_io(|p| fix_ipc_unlink(p)).lift;
+                pure $ ()
+            )
+        });
+
+        // Build sockaddr; close the fresh fd if that fails.
+        let sa_res = *path._make_sockaddr.to_result.lift;
+        let (addr_buf, addr_len) = *(match sa_res {
+            err(msg) => (
+                let _ = *fix_ipc_close_unowned(fd).lift;
+                throw $ msg
+            ),
+            ok(v) => pure $ v
+        });
+
+        // bind(2)
+        let rc = *addr_buf.borrow_boxed_io(|addr_ptr|
+            fix_ipc_bind(fd, addr_ptr, addr_len)
+        ).lift;
+        if rc.to_I64 != 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let _ = *fix_ipc_close_unowned(fd).lift;
+            let msg = *ipc_error_string("bind " + path.to_string, errnum).lift;
+            throw $ msg
+        };
+
+        // listen(2)
+        let rc = *fix_ipc_listen(fd, 128.to_CInt).lift;
+        if rc.to_I64 != 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let _ = *fix_ipc_close_unowned(fd).lift;
+            let msg = *ipc_error_string("listen", errnum).lift;
+            throw $ msg
+        };
+
+        pure $ UdsListener { fd : fd, path : path }
+    );
+
+    // `bind`, then for a filesystem path `chmod` the created socket file
+    // to `mode` (e.g. `0o600`). The mode is ignored for abstract paths
+    // (they have no filesystem permissions). On chmod failure the
+    // just-created listener is closed before the error surfaces.
+    bind_with_mode : UdsPath -> I64 -> IOFail UdsListener;
+    bind_with_mode = |path, mode| (
+        let l = *UdsListener::bind(path);
+        let _ = *(match path._fs_c_path {
+            none()      => pure $ (),
+            some(cpath) => (
+                let rc = *cpath.borrow_boxed_io(|p|
+                    fix_ipc_chmod(p, mode.to_CInt)
+                ).lift;
+                if rc.to_I64 != 0 {
+                    let errnum = *fix_ipc_last_errno(()).lift;
+                    let _ = *l.close.lift;
+                    let msg = *ipc_error_string(
+                        "chmod " + path.to_string, errnum
+                    ).lift;
+                    throw $ msg
+                };
+                pure $ ()
+            )
+        });
+        pure $ l
+    );
+
+    // Close the listening fd and, for a filesystem path, unlink the
+    // socket file. The fd is a bare listening fd (no IOHandle), so we
+    // close it directly via the shim.
+    close : UdsListener -> IO ();
+    close = |l| (
+        let _ = *fix_ipc_close_unowned(l.@fd);
+        match l.@path._fs_c_path {
+            none()      => pure $ (),
+            some(cpath) => (
+                let _ = *cpath.borrow_boxed_io(|p| fix_ipc_unlink(p));
+                pure $ ()
+            )
+        }
+    );
+
+    // Block until a client connects; wrap the accepted fd into a
+    // `UdsStream`. The peer is anonymous (`peer_path` is `None`).
+    accept : UdsListener -> IOFail UdsStream;
+    accept = |l| (
+        let nfd = *fix_ipc_accept(l.@fd).lift;
+        if nfd.to_I64 < 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let msg = *ipc_error_string("accept", errnum).lift;
+            throw $ msg
+        };
+        UdsStream::_from_connected_fd(nfd, none())
+    );
+
+    // Wait at most `millis` ms for a connection: `Some(stream)` if one
+    // arrives, `None` on timeout, `IOFail` on a genuine error. A timeout
+    // of 0 polls without blocking.
+    //
+    // Implemented with `poll(POLLIN)` on the listening fd rather than
+    // SO_RCVTIMEO: on the BSD/macOS family a receive timeout does NOT
+    // bound `accept`, so the socket-timeout approach would block forever
+    // there. `poll` is portable across Linux and macOS. Once `poll`
+    // reports the fd readable, `accept` returns without blocking.
+    accept_timeout : I64 -> UdsListener -> IOFail (Option UdsStream);
+    accept_timeout = |millis, l| (
+        let pr = *fix_ipc_poll_in(l.@fd, millis.to_CInt).lift;
+        if pr.to_I64 == 0 {
+            pure $ none() // timed out: no connection within the window
+        };
+        if pr.to_I64 < 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let msg = *ipc_error_string("poll", errnum).lift;
+            throw $ msg
+        };
+        // Readable ⇒ a connection is pending; accept will not block.
+        let nfd = *fix_ipc_accept(l.@fd).lift;
+        if nfd.to_I64 < 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let msg = *ipc_error_string("accept", errnum).lift;
+            throw $ msg
+        };
+        let s = *UdsStream::_from_connected_fd(nfd, none());
+        pure $ some(s)
+    );
+
+}

@@ -1,0 +1,37 @@
+// Top-level facade for ipc-fix.
+//
+//     import Yaynu.Ipc;
+//
+// Brings the public submodules into scope:
+//
+//   * `Yaynu.Ipc.Path`     — `UdsPath` (`filesystem` / `abstract`),
+//                            `parse`, `to_string`.
+//   * `Yaynu.Ipc.Listener` — `UdsListener`, `bind`, `bind_with_mode`,
+//                            `accept`, `accept_timeout`, `local_path`,
+//                            `as_raw_fd`, `close`.
+//   * `Yaynu.Ipc.Stream`   — `UdsStream`, `connect`, `get_handle`,
+//                            `as_raw_fd`, `close`, `set_read_timeout`,
+//                            `set_write_timeout`, `shutdown_read`,
+//                            `shutdown_write`, and the `Yaynu.Io.ByteStream`
+//                            impl that lets protocol code treat a
+//                            `UdsStream` like an `IOHandle`.
+//   * `Yaynu.Ipc.Framing`  — `write_message`, `read_message`,
+//                            `read_message_timeout`, plus the pure
+//                            `encode_length` / `decode_length` codec.
+//
+// `Yaynu.Ipc.Ffi` is deliberately NOT re-exported: it is raw libc + shim
+// glue and external callers should never reach in directly.
+//
+// Type and function names are kept free of the "Yaynu" prefix. A future
+// standalone release can rename the namespace from `Yaynu.Ipc` to plain
+// `Ipc` via a single find-and-replace over `import` statements and the
+// `fixproj.toml` file list, without touching anything else.
+module Yaynu.Ipc;
+
+import Yaynu.Ipc.Path;
+import Yaynu.Ipc.Listener;
+import Yaynu.Ipc.Stream;
+import Yaynu.Ipc.Framing;
+
+version : String;
+version = "0.1.0";

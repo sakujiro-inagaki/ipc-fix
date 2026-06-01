@@ -1,0 +1,169 @@
+// Connected Unix-domain stream.
+//
+// `UdsStream` wraps a `Std::IO::IOHandle` (created by `fdopen` on a
+// connected socket) plus the raw fd for `as_raw_fd` + shutdown +
+// setsockopt. Byte-level I/O is intentionally NOT re-implemented on top
+// of read/write; callers get the full `Std::IO` surface — `read_line`,
+// `read_bytes`, `read_n_bytes`, `write_bytes`, `flush`, `is_eof`,
+// `close_file` — by going through `.get_handle`, or via the
+// `Yaynu.Io.ByteStream` trait impl at the bottom of this module.
+//
+// Ownership: the `IOHandle`'s destructor calls `fclose`, which closes the
+// underlying fd. The `fd` field is a reference copy for as_raw_fd /
+// shutdown / setsockopt use only — never `close(fd)` on it directly
+// (that would be a double-close when the IOHandle drops).
+module Yaynu.Ipc.Stream;
+
+import Yaynu.Ipc.Ffi;
+import Yaynu.Ipc.Path;
+import Yaynu.Io.ByteStream;
+
+type UdsStream = box struct {
+    handle : IOHandle,
+    peer_path : Option UdsPath,
+    fd : CInt
+};
+
+namespace UdsStream {
+
+    get_handle : UdsStream -> IOHandle;
+    get_handle = |s| s.@handle;
+
+    // The peer's `UdsPath` when known (set by `connect`); `None` for
+    // streams produced by `accept` (Unix-domain peers are anonymous).
+    peer_path : UdsStream -> Option UdsPath;
+    peer_path = |s| s.@peer_path;
+
+    as_raw_fd : UdsStream -> CInt;
+    as_raw_fd = |s| s.@fd;
+
+    // Wrap an already-connected fd in an `IOHandle` via `fdopen`, taking
+    // ownership of the fd. On `fdopen` failure the fd was NOT transferred,
+    // so we close it ourselves. Shared by `connect` and `Listener::accept`.
+    _from_connected_fd : CInt -> Option UdsPath -> IOFail UdsStream;
+    _from_connected_fd = |fd, peer| (
+        let mode_bytes = "r+b".get_bytes;
+        let file_ptr = *mode_bytes.borrow_boxed_io(|m|
+            fix_ipc_fdopen(fd, m)
+        ).lift;
+        if file_ptr == nullptr {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let _ = *fix_ipc_close_unowned(fd).lift;
+            let msg = *ipc_error_string("fdopen", errnum).lift;
+            throw $ msg
+        };
+        let handle = *IOHandle::from_file_ptr(file_ptr).lift;
+        pure $ UdsStream { handle : handle, peer_path : peer, fd : fd }
+    );
+
+    // Create an AF_UNIX / SOCK_STREAM socket, connect it to `path`, and
+    // wrap the connected fd in an IOHandle. On any failure before the fd
+    // is handed to `fdopen`, the partial fd is released so nothing leaks.
+    connect : UdsPath -> IOFail UdsStream;
+    connect = |path| (
+        let fd = *fix_ipc_socket(()).lift;
+        if fd.to_I64 < 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let msg = *ipc_error_string("socket", errnum).lift;
+            throw $ msg
+        };
+
+        // Build sockaddr; close the fresh fd if that fails.
+        let sa_res = *path._make_sockaddr.to_result.lift;
+        let (addr_buf, addr_len) = *(match sa_res {
+            err(msg) => (
+                let _ = *fix_ipc_close_unowned(fd).lift;
+                throw $ msg
+            ),
+            ok(v) => pure $ v
+        });
+
+        // connect(2)
+        let rc = *addr_buf.borrow_boxed_io(|addr_ptr|
+            fix_ipc_connect(fd, addr_ptr, addr_len)
+        ).lift;
+        if rc.to_I64 != 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let _ = *fix_ipc_close_unowned(fd).lift;
+            let msg = *ipc_error_string(
+                "connect " + path.to_string, errnum
+            ).lift;
+            throw $ msg
+        };
+
+        _from_connected_fd(fd, some(path))
+    );
+
+    // Close the connection by closing the embedded IOHandle (its `fclose`
+    // releases the fd). The named entry point; the `ByteStream::close`
+    // impl delegates here.
+    close : UdsStream -> IO ();
+    close = |s| Std::IO::close_file(s.@handle);
+
+    // ---- timeouts (SO_RCVTIMEO / SO_SNDTIMEO) ------------------------
+
+    _set_timeout : CInt -> I64 -> String -> UdsStream -> IOFail UdsStream;
+    _set_timeout = |optname, millis, op_label, s| (
+        let rc = *fix_ipc_setsockopt_timeval_ms(
+            s.@fd, optname, millis.to_CLongLong
+        ).lift;
+        if rc.to_I64 != 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let msg = *ipc_error_string("setsockopt " + op_label, errnum).lift;
+            throw $ msg
+        };
+        pure $ s
+    );
+
+    set_read_timeout : I64 -> UdsStream -> IOFail UdsStream;
+    set_read_timeout = |millis, s| (
+        let opt = *so_rcvtimeo(()).lift;
+        _set_timeout(opt, millis, "SO_RCVTIMEO", s)
+    );
+
+    set_write_timeout : I64 -> UdsStream -> IOFail UdsStream;
+    set_write_timeout = |millis, s| (
+        let opt = *so_sndtimeo(()).lift;
+        _set_timeout(opt, millis, "SO_SNDTIMEO", s)
+    );
+
+    // ---- half-close (shutdown) ---------------------------------------
+
+    _shutdown : CInt -> String -> UdsStream -> IOFail UdsStream;
+    _shutdown = |how, op_label, s| (
+        let rc = *fix_ipc_shutdown(s.@fd, how).lift;
+        if rc.to_I64 != 0 {
+            let errnum = *fix_ipc_last_errno(()).lift;
+            let msg = *ipc_error_string("shutdown " + op_label, errnum).lift;
+            throw $ msg
+        };
+        pure $ s
+    );
+
+    // Tell the peer no further reads will occur (SHUT_RD).
+    shutdown_read : UdsStream -> IOFail UdsStream;
+    shutdown_read = |s| (
+        let how = *shut_rd(()).lift;
+        _shutdown(how, "SHUT_RD", s)
+    );
+
+    // Tell the peer no further writes will occur (SHUT_WR); the peer's
+    // next read observes EOF once buffered data drains.
+    shutdown_write : UdsStream -> IOFail UdsStream;
+    shutdown_write = |s| (
+        let how = *shut_wr(()).lift;
+        _shutdown(how, "SHUT_WR", s)
+    );
+
+}
+
+// `UdsStream` participates in the `Yaynu.Io.ByteStream` trait so protocol
+// code written against the trait targets a UDS connection unchanged.
+// Every method is a 1-line delegation to the embedded IOHandle's
+// ByteStream impl (defined in io-fix).
+impl UdsStream : Yaynu.Io.ByteStream::ByteStream {
+    read_up_to = |n, s| Yaynu.Io.ByteStream::ByteStream::read_up_to(n, s.@handle);
+    write_bytes = |bs, s| Yaynu.Io.ByteStream::ByteStream::write_bytes(bs, s.@handle);
+    flush = |s| Yaynu.Io.ByteStream::ByteStream::flush(s.@handle);
+    close = |s| Yaynu.Io.ByteStream::ByteStream::close(s.@handle);
+}

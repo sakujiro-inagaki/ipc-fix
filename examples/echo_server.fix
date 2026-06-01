@@ -1,0 +1,60 @@
+// Minimal framed-echo server over a Unix Domain Socket.
+//
+//     fix run --allow-preliminary-commands -f examples/echo_server.fix [socket-path]
+//
+// Binds a UDS at `socket-path` (default `/tmp/ipc-fix-echo.sock`), accepts
+// a single client, and echoes every length-prefixed message back until the
+// client disconnects. Pair it with `examples/echo_client.fix`.
+//
+// This file is not part of the library build set; pass it explicitly on
+// the `fix run` command line. It touches only the public facade
+// (`Yaynu.Ipc.*`) so it doubles as a smoke test of the re-exports.
+module Main;
+
+import Yaynu.Ipc;
+import Yaynu.Ipc.Path;
+import Yaynu.Ipc.Listener;
+import Yaynu.Ipc.Stream;
+import Yaynu.Ipc.Framing;
+
+_default_path : String;
+_default_path = "/tmp/ipc-fix-echo.sock";
+
+_max_size : I64;
+_max_size = 16 * 1024 * 1024;
+
+// Echo framed messages back until the peer closes (read_message then
+// fails, ending the loop).
+serve : UdsStream -> IOFail ();
+serve = |stream| (
+    loop_m((), |_|
+        let r = *Framing::read_message(_max_size, stream).to_result.lift;
+        match r {
+            err(_)        => break_m $ (),
+            ok((msg, _))  => (
+                let _ = *Framing::write_message(msg, stream);
+                continue_m $ ()
+            )
+        }
+    )
+);
+
+main : IO ();
+main = (
+    let args = *get_args;
+    let path_str = if args.@size >= 2 { args.@(1) } else { _default_path };
+    let r = *do {
+        let listener = *UdsListener::bind_with_mode(UdsPath::parse(path_str), 0o600);
+        eprintln("echo_server: listening on " + path_str).lift;;
+        let stream = *listener.accept;
+        eprintln("echo_server: client connected").lift;;
+        serve(stream);;
+        UdsStream::close(stream).lift;;
+        listener.close.lift;;
+        pure $ ()
+    }.to_result;
+    match r {
+        err(msg) => eprintln("echo_server: error: " + msg),
+        ok(_)    => eprintln("echo_server: done")
+    }
+);

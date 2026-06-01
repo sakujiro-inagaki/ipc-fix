@@ -1,0 +1,129 @@
+// Optional length-prefixed message framing over a `UdsStream`.
+//
+// Wire format: a 4-byte big-endian unsigned length prefix followed by
+// exactly that many payload bytes. A zero-length payload (prefix
+// `00 00 00 00`, no body) is a valid frame. Payloads are opaque bytes.
+//
+// Framing is OPTIONAL — callers may write to the stream directly. The
+// header codec (`encode_length` / `decode_length`) is pure and
+// independently testable; `write_message` / `read_message` layer thin
+// I/O over it. `read_message` guards against a hostile length field with
+// a `max_size` cap checked BEFORE the body is allocated or read.
+module Yaynu.Ipc.Framing;
+
+import Yaynu.Ipc.Ffi;
+import Yaynu.Ipc.Stream;
+import Yaynu.Io;
+import Yaynu.Io.ByteStream;
+
+namespace Framing {
+
+    // ---- pure header codec -------------------------------------------
+
+    // Encode a length as 4 big-endian bytes. `n` is assumed in
+    // `0 ..= 2^31 - 1` (the supported frame size range).
+    encode_length : I64 -> Array U8;
+    encode_length = |n| [
+        n.shift_right(24).bit_and(255).to_U8,
+        n.shift_right(16).bit_and(255).to_U8,
+        n.shift_right(8).bit_and(255).to_U8,
+        n.bit_and(255).to_U8
+    ];
+
+    // Decode the first 4 bytes of `bs` as a big-endian length. The caller
+    // guarantees `bs` holds at least 4 bytes.
+    decode_length : Array U8 -> I64;
+    decode_length = |bs|
+        bs.@(0).to_I64.shift_left(24)
+        .bit_or(bs.@(1).to_I64.shift_left(16))
+        .bit_or(bs.@(2).to_I64.shift_left(8))
+        .bit_or(bs.@(3).to_I64);
+
+    // ---- write -------------------------------------------------------
+
+    // Write the 4-byte length prefix and the payload, then flush so the
+    // message is delivered promptly. Returns the stream for chaining.
+    write_message : Array U8 -> UdsStream -> IOFail UdsStream;
+    write_message = |payload, s| (
+        let header = encode_length(payload.@size);
+        ByteStream::write_bytes(header, s);;
+        ByteStream::write_bytes(payload, s);;
+        ByteStream::flush(s);;
+        pure $ s
+    );
+
+    // ---- read --------------------------------------------------------
+
+    // Read one framed message: the 4-byte prefix, a `max_size` check, then
+    // exactly `len` body bytes. A length above `max_size` fails before the
+    // body is read (DoS guard). A short read (peer closed mid-message)
+    // surfaces as an `IOFail` via `read_exact`. Returns the payload and
+    // the stream.
+    read_message : I64 -> UdsStream -> IOFail (Array U8, UdsStream);
+    read_message = |max_size, s| (
+        let header = *Io::read_exact(4, s);
+        let len = decode_length(header);
+        if len < 0 {
+            throw $ "ipc: framing: negative length prefix"
+        };
+        if len > max_size {
+            throw $ "ipc: framing: message length " + len.to_string
+                + " exceeds max_size " + max_size.to_string
+        };
+        let body = *Io::read_exact(len, s);
+        pure $ (body, s)
+    );
+
+    // True iff the most recent failing syscall left errno at
+    // EAGAIN/EWOULDBLOCK — i.e. a read timeout rather than a real error.
+    _is_would_block : IOFail Bool;
+    _is_would_block = (
+        let errnum = *fix_ipc_last_errno(()).lift;
+        let eagain_v = *eagain(()).lift;
+        let ewb_v = *ewouldblock(()).lift;
+        pure $ errnum == eagain_v || errnum == ewb_v
+    );
+
+    // Like `read_message`, but bounded by a millisecond read timeout.
+    // `None` if the timeout elapses before a complete message arrives,
+    // `Some(payload)` on success, `IOFail` on a genuine error or an
+    // oversized length. The socket's read timeout is restored to blocking
+    // (0) before returning on every path.
+    read_message_timeout : I64 -> I64 -> UdsStream -> IOFail (Option (Array U8), UdsStream);
+    read_message_timeout = |millis, max_size, s| (
+        let s = *s.set_read_timeout(millis);
+        let header_res = *Io::read_exact(4, s).to_result.lift;
+        match header_res {
+            err(msg) => (
+                let timed_out = *_is_would_block;
+                let s = *s.set_read_timeout(0);
+                if timed_out { pure $ (none(), s) } else { throw $ msg }
+            ),
+            ok(header) => (
+                let len = decode_length(header);
+                if len < 0 {
+                    let _ = *s.set_read_timeout(0);
+                    throw $ "ipc: framing: negative length prefix"
+                };
+                if len > max_size {
+                    let _ = *s.set_read_timeout(0);
+                    throw $ "ipc: framing: message length " + len.to_string
+                        + " exceeds max_size " + max_size.to_string
+                };
+                let body_res = *Io::read_exact(len, s).to_result.lift;
+                match body_res {
+                    err(msg) => (
+                        let timed_out = *_is_would_block;
+                        let s = *s.set_read_timeout(0);
+                        if timed_out { pure $ (none(), s) } else { throw $ msg }
+                    ),
+                    ok(body) => (
+                        let s = *s.set_read_timeout(0);
+                        pure $ (some(body), s)
+                    )
+                }
+            )
+        }
+    );
+
+}

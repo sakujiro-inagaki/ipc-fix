@@ -1,0 +1,42 @@
+[general]
+## Project name. This is a required field.
+name = "ipc"
+
+## Project version (in semver). This is a required field.
+version = "0.1.0"
+
+## Fix version requirement.
+fix_version = "1.3.0"
+
+## Project license.
+license = "MIT"
+
+description = "Unix Domain Socket (SOCK_STREAM) IPC for Fix, built on Std::IO::IOHandle and the io-fix ByteStream trait. Filesystem + Linux abstract namespace, optional length-prefixed framing. Linux/macOS only."
+
+[build]
+## Fix source files. Each new src/Yaynu/Ipc/*.fix file must be added here.
+files = [
+    "src/Yaynu/Ipc.fix",
+    "src/Yaynu/Ipc/Ffi.fix",
+    "src/Yaynu/Ipc/Path.fix",
+    "src/Yaynu/Ipc/Listener.fix",
+    "src/Yaynu/Ipc/Stream.fix",
+    "src/Yaynu/Ipc/Framing.fix",
+]
+
+## C shim object — produced by scripts/build_shim.sh during preliminary_commands.
+objects = ["build/ipc_shim.o"]
+
+## Preliminary commands: compile the C shim to build/ipc_shim.o.
+## ipc-fix depends only on libc, so there is no pkg-config step and no
+## `fix.ld_flags=` emission — libc is linked by default.
+preliminary_commands = [["sh", "scripts/build_shim.sh"]]
+
+# Additional build options when running `fix test`.
+[build.test]
+files = ["tests/IpcTest.fix"]
+
+[[dependencies]]
+name = "io"
+version = "0.1.1"
+git = { url = "https://github.com/sakujiro-inagaki/io-fix.git" }

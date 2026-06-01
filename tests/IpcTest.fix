@@ -1,0 +1,300 @@
+// Test entry point for ipc-fix.
+//
+// Unit tests (UdsPath classification/round-trip, framing codec) and local
+// integration tests (loopback bind→connect→accept, timeouts, a 1 MB
+// round-trip, permission modes) all run unconditionally — Unix-domain
+// sockets are process-local and reliable, so no network gate is needed.
+// Two cases self-skip when the environment can't support them: the
+// abstract namespace (Linux-only) and the 0000-denied check (meaningless
+// as root).
+//
+// Output format: `PASS <label>` / `FAIL <label>` / `SKIP <label>` on
+// stderr, grep-able. The 1 MB transfer would deadlock single-threaded on
+// the default ~8 KB socket buffer, so the test raises SO_SNDBUF/SO_RCVBUF
+// via the internal Ffi setsockopt helper first.
+module Test;
+
+import Yaynu.Ipc;
+import Yaynu.Ipc.Path;
+import Yaynu.Ipc.Listener;
+import Yaynu.Ipc.Stream;
+import Yaynu.Ipc.Framing;
+import Yaynu.Ipc.Ffi;
+import Yaynu.Io;
+import Yaynu.Io.ByteStream;
+
+// ---- harness ---------------------------------------------------------
+
+_check : String -> Bool -> IO ();
+_check = |label, ok|
+    if ok { eprintln("PASS " + label) } else { eprintln("FAIL " + label) };
+
+_skip : String -> IO ();
+_skip = |label| eprintln("SKIP " + label);
+
+// ---- 10.1: UdsPath classification + round-trip -----------------------
+
+test_path_parse : IO ();
+test_path_parse = (
+    let pf = UdsPath::parse("/run/yaynu/broker.sock");
+    _check("parse /run/... is filesystem", pf.is_filesystem);;
+    _check("filesystem to_string", pf.to_string == "/run/yaynu/broker.sock");;
+
+    let pa = UdsPath::parse("@yaynu-broker");
+    _check("parse @yaynu-broker is abstract", pa.is_abstract);;
+    _check("abstract to_string re-prefixes @", pa.to_string == "@yaynu-broker");;
+
+    // parse ∘ to_string round-trip for both forms.
+    _check("roundtrip filesystem", UdsPath::parse("/a/b.sock").to_string == "/a/b.sock");;
+    _check("roundtrip abstract", UdsPath::parse("@name").to_string == "@name");;
+    pure()
+);
+
+// ---- 10.1: framing length codec + pure round-trip --------------------
+
+test_framing_codec : IO ();
+test_framing_codec = (
+    let enc5 = Framing::encode_length(5);
+    _check("encode 5 = 00 00 00 05",
+        enc5.@(0) == 0_U8 && enc5.@(1) == 0_U8 &&
+        enc5.@(2) == 0_U8 && enc5.@(3) == 5_U8);;
+    _check("decode(encode 5) == 5", Framing::decode_length(enc5) == 5);;
+
+    let enc0 = Framing::encode_length(0);
+    _check("encode 0 = 00 00 00 00",
+        enc0.@(0) == 0_U8 && enc0.@(1) == 0_U8 &&
+        enc0.@(2) == 0_U8 && enc0.@(3) == 0_U8);;
+
+    let big = 1000000;
+    _check("decode(encode 1e6) round-trips",
+        Framing::decode_length(Framing::encode_length(big)) == big);;
+    // A value using the high byte exercises the full 4-byte width.
+    let wide = 0x01020304;
+    let encw = Framing::encode_length(wide);
+    _check("encode 0x01020304 byte order",
+        encw.@(0) == 1_U8 && encw.@(1) == 2_U8 &&
+        encw.@(2) == 3_U8 && encw.@(3) == 4_U8);;
+    _check("decode(encode 0x01020304)", Framing::decode_length(encw) == wide);;
+    pure()
+);
+
+// ---- 10.2: bind → connect → accept → send/receive --------------------
+
+test_echo_roundtrip : IO ();
+test_echo_roundtrip = (
+    let path = UdsPath::parse("/tmp/ipc-fix-test-echo.sock");
+    let ping = "ping".get_bytes.pop_back;
+    let r = *do {
+        let listener = *UdsListener::bind(path);
+        let client = *UdsStream::connect(path);
+        let server = *listener.accept;
+        let client = *Framing::write_message(ping, client);
+        let (got, _) = *Framing::read_message(1024, server);
+        UdsStream::close(client).lift;;
+        UdsStream::close(server).lift;;
+        listener.close.lift;;
+        pure $ got == ping
+    }.to_result;
+    match r {
+        err(msg) => _check("echo roundtrip: " + msg, false),
+        ok(ok)   => _check("echo roundtrip ping==ping", ok)
+    }
+);
+
+// ---- 10.2: peer close ⇒ EOF read -------------------------------------
+
+test_disconnect_eof : IO ();
+test_disconnect_eof = (
+    let path = UdsPath::parse("/tmp/ipc-fix-test-eof.sock");
+    let r = *do {
+        let listener = *UdsListener::bind(path);
+        let client = *UdsStream::connect(path);
+        let server = *listener.accept;
+        // Client closes; the server's next read observes EOF (empty).
+        UdsStream::close(client).lift;;
+        let got = *ByteStream::read_up_to(16, server);
+        UdsStream::close(server).lift;;
+        listener.close.lift;;
+        pure $ got.@size == 0
+    }.to_result;
+    match r {
+        err(msg) => _check("disconnect EOF: " + msg, false),
+        ok(ok)   => _check("disconnect EOF empty read", ok)
+    }
+);
+
+// ---- 10.3: accept_timeout ⇒ None on timeout --------------------------
+
+test_accept_timeout_none : IO ();
+test_accept_timeout_none = (
+    let path = UdsPath::parse("/tmp/ipc-fix-test-acc.sock");
+    let r = *do {
+        let listener = *UdsListener::bind(path);
+        let res = *listener.accept_timeout(50);
+        listener.close.lift;;
+        pure $ res.is_none
+    }.to_result;
+    match r {
+        err(msg) => _check("accept_timeout None: " + msg, false),
+        ok(ok)   => _check("accept_timeout None with no client", ok)
+    }
+);
+
+// ---- 10.3: read_message_timeout ⇒ None on timeout --------------------
+
+test_read_message_timeout_none : IO ();
+test_read_message_timeout_none = (
+    let path = UdsPath::parse("/tmp/ipc-fix-test-rmt.sock");
+    let r = *do {
+        let listener = *UdsListener::bind(path);
+        let client = *UdsStream::connect(path);
+        let server = *listener.accept;
+        // No data sent ⇒ the timed read returns None.
+        let (res, _) = *Framing::read_message_timeout(50, 1024, server);
+        UdsStream::close(client).lift;;
+        UdsStream::close(server).lift;;
+        listener.close.lift;;
+        pure $ res.is_none
+    }.to_result;
+    match r {
+        err(msg) => _check("read_message_timeout None: " + msg, false),
+        ok(ok)   => _check("read_message_timeout None with no data", ok)
+    }
+);
+
+// ---- 10.3: 1 MB message round-trips without loss ---------------------
+
+// Raise a socket buffer so a large message can be written single-threaded
+// without blocking on the default ~8 KB kernel buffer. Internal Ffi use.
+_raise_buf : CInt -> CInt -> I64 -> IOFail ();
+_raise_buf = |fd, optname, bytes| (
+    let lvl = *Ffi::sol_socket(()).lift;
+    let _ = *Ffi::fix_ipc_setsockopt_int(fd, lvl, optname, bytes.to_CInt).lift;
+    pure $ ()
+);
+
+test_large_message : IO ();
+test_large_message = (
+    let path = UdsPath::parse("/tmp/ipc-fix-test-big.sock");
+    let size = 1024 * 1024;
+    let payload = Array::fill(size, 7_U8).set(0, 1_U8).set(size - 1, 2_U8);
+    let r = *do {
+        let listener = *UdsListener::bind(path);
+        let client = *UdsStream::connect(path);
+        let server = *listener.accept;
+
+        // 4 MB buffers so the 1 MB write fully buffers before any read.
+        let snd = *Ffi::so_sndbuf(()).lift;
+        let rcv = *Ffi::so_rcvbuf(()).lift;
+        _raise_buf(client.as_raw_fd, snd, 4 * 1024 * 1024);;
+        _raise_buf(server.as_raw_fd, rcv, 4 * 1024 * 1024);;
+
+        let client = *Framing::write_message(payload, client);
+        let (got, _) = *Framing::read_message(4 * 1024 * 1024, server);
+        UdsStream::close(client).lift;;
+        UdsStream::close(server).lift;;
+        listener.close.lift;;
+        pure $ got.@size == size && got.@(0) == 1_U8 && got.@(size - 1) == 2_U8
+    }.to_result;
+    match r {
+        err(msg) => _check("1 MB round-trip: " + msg, false),
+        ok(ok)   => _check("1 MB round-trip intact", ok)
+    }
+);
+
+// ---- 10.4: permission mode 0600 accessible ---------------------------
+
+test_mode_0600_ok : IO ();
+test_mode_0600_ok = (
+    let path = UdsPath::parse("/tmp/ipc-fix-test-mode6.sock");
+    let r = *do {
+        let listener = *UdsListener::bind_with_mode(path, 0o600);
+        // Owner can connect to a 0600 socket.
+        let client = *UdsStream::connect(path);
+        let server = *listener.accept;
+        UdsStream::close(client).lift;;
+        UdsStream::close(server).lift;;
+        listener.close.lift;;
+        pure $ true
+    }.to_result;
+    match r {
+        err(msg) => _check("mode 0600 accessible: " + msg, false),
+        ok(_)    => _check("mode 0600 accessible", true)
+    }
+);
+
+// ---- 10.4: permission mode 0000 denied (skipped as root) -------------
+
+_geteuid : IO CInt;
+_geteuid = FFI_CALL_IO[CInt geteuid()];
+
+test_mode_0000_denied : IO ();
+test_mode_0000_denied = (
+    let uid = *_geteuid;
+    if uid == 0.to_CInt {
+        _skip("mode 0000 denied (running as root)")
+    };
+    let path = UdsPath::parse("/tmp/ipc-fix-test-mode0.sock");
+    let r = *do {
+        let listener = *UdsListener::bind_with_mode(path, 0o000);
+        // A connect to a 0000 socket must be denied (EACCES).
+        let res = *UdsStream::connect(path).to_result.lift;
+        listener.close.lift;;
+        pure $ res.is_err
+    }.to_result;
+    match r {
+        err(msg) => _check("mode 0000 denied: " + msg, false),
+        ok(ok)   => _check("mode 0000 denies connect", ok)
+    }
+);
+
+// ---- 10.4: abstract namespace (Linux only; self-skips elsewhere) -----
+
+test_abstract_namespace : IO ();
+test_abstract_namespace = (
+    let path = UdsPath::parse("@ipc-fix-test-abstract");
+    let r = *do {
+        let bind_res = *UdsListener::bind(path).to_result.lift;
+        match bind_res {
+            // Bind to an abstract name fails on macOS — treat as skip.
+            err(_) => pure $ none(),
+            ok(listener) => (
+                let client = *UdsStream::connect(path);
+                let server = *listener.accept;
+                let client = *Framing::write_message("abs".get_bytes.pop_back, client);
+                let (got, _) = *Framing::read_message(1024, server);
+                UdsStream::close(client).lift;;
+                UdsStream::close(server).lift;;
+                listener.close.lift;;
+                pure $ some(got == "abs".get_bytes.pop_back)
+            )
+        }
+    }.to_result;
+    match r {
+        err(msg) => _check("abstract namespace: " + msg, false),
+        ok(opt)  => match opt {
+            none()   => _skip("abstract namespace (not supported on this OS)"),
+            some(ok) => _check("abstract namespace round-trip", ok)
+        }
+    }
+);
+
+// ---- entry point -----------------------------------------------------
+
+test : IO ();
+test = (
+    // Unit tests.
+    test_path_parse;;
+    test_framing_codec;;
+
+    // Local integration tests.
+    test_echo_roundtrip;;
+    test_disconnect_eof;;
+    test_accept_timeout_none;;
+    test_read_message_timeout_none;;
+    test_large_message;;
+    test_mode_0600_ok;;
+    test_mode_0000_denied;;
+    test_abstract_namespace;;
+    pure()
+);

@@ -1,0 +1,47 @@
+// Minimal framed-echo client over a Unix Domain Socket.
+//
+//     fix run --allow-preliminary-commands -f examples/echo_client.fix [socket-path] [message]
+//
+// Connects to `socket-path` (default `/tmp/ipc-fix-echo.sock`), sends one
+// length-prefixed message (default "hello, uds"), reads the echoed reply,
+// and prints it. Pair it with `examples/echo_server.fix`.
+//
+// Not part of the library build set; pass it explicitly on the `fix run`
+// command line. Touches only the public facade (`Yaynu.Ipc.*`).
+module Main;
+
+import Yaynu.Ipc;
+import Yaynu.Ipc.Path;
+import Yaynu.Ipc.Stream;
+import Yaynu.Ipc.Framing;
+
+_default_path : String;
+_default_path = "/tmp/ipc-fix-echo.sock";
+
+_max_size : I64;
+_max_size = 16 * 1024 * 1024;
+
+// Decode opaque payload bytes as a string for display (assumes text).
+_to_text : Array U8 -> String;
+_to_text = |bs| String::_unsafe_from_c_str(bs.push_back(0_U8));
+
+main : IO ();
+main = (
+    let args = *get_args;
+    let path_str = if args.@size >= 2 { args.@(1) } else { _default_path };
+    let message  = if args.@size >= 3 { args.@(2) } else { "hello, uds" };
+    let r = *do {
+        let stream = *UdsStream::connect(UdsPath::parse(path_str));
+        let payload = message.get_bytes.pop_back; // drop NUL terminator
+        let stream = *Framing::write_message(payload, stream);
+        eprintln("echo_client: sent \"" + message + "\"").lift;;
+        let (echo, stream) = *Framing::read_message(_max_size, stream);
+        println("echo_client: received \"" + _to_text(echo) + "\"").lift;;
+        UdsStream::close(stream).lift;;
+        pure $ ()
+    }.to_result;
+    match r {
+        err(msg) => eprintln("echo_client: error: " + msg),
+        ok(_)    => pure $ ()
+    }
+);

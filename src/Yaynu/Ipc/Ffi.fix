@@ -1,0 +1,178 @@
+// Internal FFI surface for libc Unix-domain socket APIs via the ipc-fix
+// C shim.
+//
+// Every `FFI_CALL_IO[...]` that talks to the shim lives here. Public
+// modules (`Yaynu.Ipc.Path`, `Yaynu.Ipc.Stream`, `Yaynu.Ipc.Listener`,
+// `Yaynu.Ipc.Framing`) call the thin wrappers declared below rather than
+// invoking the shim directly. That narrows the unsafe boundary and makes
+// "no FFI outside Ffi" a one-line grep.
+//
+// The shim itself is in `c_src/ipc_shim.c`. Every Fix wrapper name
+// matches the C function name verbatim (`fix_ipc_*`) so the mapping is
+// obvious to a reader tracing a call through both layers.
+module Yaynu.Ipc.Ffi;
+
+// ---- socket ----------------------------------------------------------
+
+// `fix_ipc_socket() -> fd` — AF_UNIX / SOCK_STREAM. Returns -1 on
+// failure with errno set.
+fix_ipc_socket : () -> IO CInt;
+fix_ipc_socket = |_| FFI_CALL_IO[CInt fix_ipc_socket()];
+
+// ---- sockaddr_un construction ---------------------------------------
+
+// `fix_ipc_make_sockaddr_un(path, path_len, out_addr, out_addr_len) -> 0/-1`.
+// `path` is the encoded byte form (leading NUL ⇒ abstract). `out_addr`
+// is a caller buffer >= sizeof(struct sockaddr_un); `out_addr_len` is a
+// 1-element `Array CInt` receiving the address length to pass to
+// bind/connect. Returns -1 with errno=ENAMETOOLONG on overflow.
+fix_ipc_make_sockaddr_un : Ptr -> CInt -> Ptr -> Ptr -> IO CInt;
+fix_ipc_make_sockaddr_un = |path, path_len, out_addr, out_addr_len|
+    FFI_CALL_IO[CInt fix_ipc_make_sockaddr_un(Ptr, CInt, Ptr, Ptr),
+                path, path_len, out_addr, out_addr_len];
+
+// ---- bind / listen / accept / connect / shutdown --------------------
+
+fix_ipc_bind : CInt -> Ptr -> CInt -> IO CInt;
+fix_ipc_bind = |fd, addr, addr_len|
+    FFI_CALL_IO[CInt fix_ipc_bind(CInt, Ptr, CInt), fd, addr, addr_len];
+
+fix_ipc_listen : CInt -> CInt -> IO CInt;
+fix_ipc_listen = |fd, backlog|
+    FFI_CALL_IO[CInt fix_ipc_listen(CInt, CInt), fd, backlog];
+
+// Returns the accepted fd, or -1 with errno set. The peer is anonymous;
+// no address is reported.
+fix_ipc_accept : CInt -> IO CInt;
+fix_ipc_accept = |fd|
+    FFI_CALL_IO[CInt fix_ipc_accept(CInt), fd];
+
+fix_ipc_connect : CInt -> Ptr -> CInt -> IO CInt;
+fix_ipc_connect = |fd, addr, addr_len|
+    FFI_CALL_IO[CInt fix_ipc_connect(CInt, Ptr, CInt), fd, addr, addr_len];
+
+// Wait up to `timeout_ms` for `fd` to be readable. Returns >0 (ready),
+// 0 (timeout), or -1 (error). Portable basis for `accept_timeout`.
+fix_ipc_poll_in : CInt -> CInt -> IO CInt;
+fix_ipc_poll_in = |fd, timeout_ms|
+    FFI_CALL_IO[CInt fix_ipc_poll_in(CInt, CInt), fd, timeout_ms];
+
+fix_ipc_shutdown : CInt -> CInt -> IO CInt;
+fix_ipc_shutdown = |fd, how|
+    FFI_CALL_IO[CInt fix_ipc_shutdown(CInt, CInt), fd, how];
+
+// ---- setsockopt ------------------------------------------------------
+
+// Generic `setsockopt(level, optname, int value)`. Not used by the public
+// API in v0.1 — present so tests can raise SO_SNDBUF / SO_RCVBUF.
+fix_ipc_setsockopt_int : CInt -> CInt -> CInt -> CInt -> IO CInt;
+fix_ipc_setsockopt_int = |fd, level, optname, value|
+    FFI_CALL_IO[CInt fix_ipc_setsockopt_int(CInt, CInt, CInt, CInt),
+                fd, level, optname, value];
+
+// Set SO_RCVTIMEO / SO_SNDTIMEO (selected by `optname`) from a
+// millisecond value; level is always SOL_SOCKET. `millis` is `long long`
+// on the C side to match Fix's I64.
+fix_ipc_setsockopt_timeval_ms : CInt -> CInt -> CLongLong -> IO CInt;
+fix_ipc_setsockopt_timeval_ms = |fd, optname, millis|
+    FFI_CALL_IO[CInt fix_ipc_setsockopt_timeval_ms(CInt, CInt, CLongLong),
+                fd, optname, millis];
+
+// ---- chmod / unlink --------------------------------------------------
+
+// `path` is a NUL-terminated C string (filesystem path).
+fix_ipc_chmod : Ptr -> CInt -> IO CInt;
+fix_ipc_chmod = |path, mode|
+    FFI_CALL_IO[CInt fix_ipc_chmod(Ptr, CInt), path, mode];
+
+fix_ipc_unlink : Ptr -> IO CInt;
+fix_ipc_unlink = |path|
+    FFI_CALL_IO[CInt fix_ipc_unlink(Ptr), path];
+
+// ---- fdopen / close-unowned -----------------------------------------
+
+// Returns a FILE* (non-null on success) or NULL on failure.
+fix_ipc_fdopen : CInt -> Ptr -> IO Ptr;
+fix_ipc_fdopen = |fd, mode|
+    FFI_CALL_IO[Ptr fix_ipc_fdopen(CInt, Ptr), fd, mode];
+
+// Close a fd that has NOT been handed to `fdopen`. Used only on the
+// error path before `IOHandle` takes ownership — never on an fd that
+// `IOHandle` already owns (that would double-close via `fclose`).
+fix_ipc_close_unowned : CInt -> IO ();
+fix_ipc_close_unowned = |fd|
+    FFI_CALL_IO[() fix_ipc_close_unowned(CInt), fd];
+
+// ---- errno + strerror -----------------------------------------------
+
+// Fetch errno. Avoids depending on `Std::FFI::get_errno` for maximum
+// portability; the shim is always available.
+fix_ipc_last_errno : () -> IO CInt;
+fix_ipc_last_errno = |_| FFI_CALL_IO[CInt fix_ipc_last_errno()];
+
+// Writes a NUL-terminated human-readable error string into `buf`. Hides
+// the GNU vs XSI `strerror_r` signature difference inside the shim.
+fix_ipc_strerror : CInt -> Ptr -> CSizeT -> IO ();
+fix_ipc_strerror = |errnum, buf, buflen|
+    FFI_CALL_IO[() fix_ipc_strerror(CInt, Ptr, CSizeT), errnum, buf, buflen];
+
+// ---- constant accessors ---------------------------------------------
+//
+// Fix's FFI cannot read C macros (AF_UNIX etc.) so each constant is
+// exposed via a parameterless shim function.
+
+af_unix : () -> IO CInt;
+af_unix = |_| FFI_CALL_IO[CInt fix_ipc_AF_UNIX()];
+
+sock_stream : () -> IO CInt;
+sock_stream = |_| FFI_CALL_IO[CInt fix_ipc_SOCK_STREAM()];
+
+sol_socket : () -> IO CInt;
+sol_socket = |_| FFI_CALL_IO[CInt fix_ipc_SOL_SOCKET()];
+
+so_rcvtimeo : () -> IO CInt;
+so_rcvtimeo = |_| FFI_CALL_IO[CInt fix_ipc_SO_RCVTIMEO()];
+
+so_sndtimeo : () -> IO CInt;
+so_sndtimeo = |_| FFI_CALL_IO[CInt fix_ipc_SO_SNDTIMEO()];
+
+// Internal — for tests raising socket buffer sizes (see setsockopt_int).
+so_sndbuf : () -> IO CInt;
+so_sndbuf = |_| FFI_CALL_IO[CInt fix_ipc_SO_SNDBUF()];
+
+so_rcvbuf : () -> IO CInt;
+so_rcvbuf = |_| FFI_CALL_IO[CInt fix_ipc_SO_RCVBUF()];
+
+shut_rd : () -> IO CInt;
+shut_rd = |_| FFI_CALL_IO[CInt fix_ipc_SHUT_RD()];
+
+shut_wr : () -> IO CInt;
+shut_wr = |_| FFI_CALL_IO[CInt fix_ipc_SHUT_WR()];
+
+shut_rdwr : () -> IO CInt;
+shut_rdwr = |_| FFI_CALL_IO[CInt fix_ipc_SHUT_RDWR()];
+
+eagain : () -> IO CInt;
+eagain = |_| FFI_CALL_IO[CInt fix_ipc_EAGAIN()];
+
+ewouldblock : () -> IO CInt;
+ewouldblock = |_| FFI_CALL_IO[CInt fix_ipc_EWOULDBLOCK()];
+
+// ---- Error-message helper -------------------------------------------
+
+// Build the library's canonical error string:
+//   "ipc: <op> (errno=<n>, <strerror>)"
+//
+// Called from higher-level modules when an FFI call returns -1. The `op`
+// argument is a short verb like "connect" or "bind /tmp/x.sock".
+// Returns `IO String` (not a plain `String`) because we go through the
+// shim to format strerror portably.
+ipc_error_string : String -> CInt -> IO String;
+ipc_error_string = |op, errnum| (
+    let buf = Array::fill(256, 0_U8);
+    let (buf, _) = *buf.mutate_boxed_io(|buf_ptr|
+        fix_ipc_strerror(errnum, buf_ptr, 256.to_CSizeT).bind(|_| pure $ 0.to_CInt)
+    );
+    let msg = String::_unsafe_from_c_str(buf);
+    pure $ "ipc: " + op + " (errno=" + errnum.to_I64.to_string + ", " + msg + ")"
+);
